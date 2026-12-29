@@ -11,12 +11,17 @@ const app = express();
 const allowedOrigins = [
     "http://localhost:5173",
     "http://localhost:5174",
-    "https://convene-obscure-hazily.ngrok-free.dev"
-];
+    "https://convene-obscure-hazily.ngrok-free.dev",
+    process.env.CLIENT_URL
+].filter(Boolean);
 
 app.use(cors({ origin: allowedOrigins }));
 app.use(express.json());
-
+app.get("/", (req, res) => {
+    res.status(200).json({
+        message: "SyncBoard server is running"
+    });
+});
 const server = http.createServer(app);
 
 const io = new Server(server, {
@@ -26,19 +31,17 @@ const io = new Server(server, {
     }
 });
 
-// Meeting rooms and their discussions.
 const rooms = new Map();
 
 function getBoardState(room) {
-    const activeBoard = room.boards.find(
-        board => board.id === room.activeBoardId
-    );
-
     return {
         boards: room.boards,
-        activeBoardId: room.activeBoardId,
-        messages: activeBoard ? activeBoard.messages : []
+        activeBoardId: room.activeBoardId
     };
+}
+
+function isParticipant(room, socketId) {
+    return room && room.participants.has(socketId);
 }
 
 io.on("connection", (socket) => {
@@ -60,6 +63,8 @@ io.on("connection", (socket) => {
             const firstBoard = {
                 id: randomUUID(),
                 title: "Discussion 1",
+                strokes: [],
+                texts: [],
                 messages: []
             };
 
@@ -77,12 +82,11 @@ io.on("connection", (socket) => {
             return;
         }
 
-        const peers = Array.from(
-            room.participants.entries()
-        ).map(([peerId, peerName]) => ({
-            id: peerId,
-            username: peerName
-        }));
+        const peers = Array.from(room.participants.entries())
+            .map(([peerId, peerName]) => ({
+                id: peerId,
+                username: peerName
+            }));
 
         room.participants.set(socket.id, name);
         socket.join(id);
@@ -104,24 +108,23 @@ io.on("connection", (socket) => {
         console.log(name, "joined", id);
     });
 
-    // CREATE A NEW DISCUSSION.
+    // CREATE DISCUSSION
     socket.on("create-board", ({ meetingId } = {}) => {
         const room = rooms.get(meetingId);
 
-        if (!room || !room.participants.has(socket.id)) {
-            return;
-        }
+        if (!isParticipant(room, socket.id)) return;
 
         const board = {
             id: randomUUID(),
             title: `Discussion ${room.boards.length + 1}`,
+            strokes: [],
+            texts: [],
             messages: []
         };
 
         room.boards.push(board);
         room.activeBoardId = board.id;
 
-        // Every participant switches to the new discussion.
         io.to(meetingId).emit("board-state", getBoardState(room));
 
         console.log(
@@ -131,23 +134,18 @@ io.on("connection", (socket) => {
         );
     });
 
-    // SWITCH THE SHARED ACTIVE DISCUSSION.
+    // SWITCH SHARED DISCUSSION
     socket.on("switch-board", ({ meetingId, boardId } = {}) => {
         const room = rooms.get(meetingId);
 
-        if (!room || !room.participants.has(socket.id)) {
-            return;
-        }
+        if (!isParticipant(room, socket.id)) return;
 
-        const board = room.boards.find(
-            item => item.id === boardId
-        );
+        const board = room.boards.find(item => item.id === boardId);
 
         if (!board) return;
 
         room.activeBoardId = boardId;
 
-        // Everyone switches to the selected discussion.
         io.to(meetingId).emit("board-state", getBoardState(room));
 
         console.log(
@@ -157,18 +155,117 @@ io.on("connection", (socket) => {
         );
     });
 
-    // SEND MESSAGE TO THE ACTIVE DISCUSSION.
+    // ADD A DRAWING OR TEXT OBJECT
+    socket.on("add-canvas-object", ({ meetingId, boardId, object } = {}) => {
+        const room = rooms.get(meetingId);
+
+        if (!isParticipant(room, socket.id) || !object?.id) return;
+
+        const board = room.boards.find(item => item.id === boardId);
+
+        if (!board || boardId !== room.activeBoardId) return;
+
+        if (object.type === "stroke") {
+            if (
+                !Array.isArray(object.points) ||
+                object.points.length < 2
+            ) return;
+
+            board.strokes.push({
+                id: object.id,
+                type: "stroke",
+                points: object.points,
+                color: object.color,
+                width: object.width,
+                username: room.participants.get(socket.id)
+            });
+        } else if (object.type === "text") {
+            if (
+                typeof object.text !== "string" ||
+                !object.text.trim()
+            ) return;
+
+            board.texts.push({
+                id: object.id,
+                type: "text",
+                x: object.x,
+                y: object.y,
+                text: object.text.trim(),
+                color: object.color,
+                fontSize: object.fontSize,
+                username: room.participants.get(socket.id)
+            });
+        } else {
+            return;
+        }
+
+        const savedObject = object.type === "stroke"
+            ? board.strokes[board.strokes.length - 1]
+            : board.texts[board.texts.length - 1];
+
+        io.to(meetingId).emit("canvas-object-added", {
+            boardId,
+            object: savedObject
+        });
+    });
+
+    // ERASE A DRAWING OR TEXT OBJECT
+    socket.on("delete-canvas-object", ({ meetingId, boardId, objectId } = {}) => {
+        const room = rooms.get(meetingId);
+
+        if (!isParticipant(room, socket.id)) return;
+        if (boardId !== room.activeBoardId) return;
+
+        const board = room.boards.find(item => item.id === boardId);
+
+        if (!board) return;
+
+        board.strokes = board.strokes.filter(
+            item => item.id !== objectId
+        );
+
+        board.texts = board.texts.filter(
+            item => item.id !== objectId
+        );
+
+        io.to(meetingId).emit("canvas-object-deleted", {
+            boardId,
+            objectId
+        });
+    });
+
+    // CLEAR ACTIVE DISCUSSION
+    socket.on("clear-canvas", ({ meetingId, boardId } = {}) => {
+        const room = rooms.get(meetingId);
+
+        if (!isParticipant(room, socket.id)) return;
+        if (boardId !== room.activeBoardId) return;
+
+        const board = room.boards.find(item => item.id === boardId);
+
+        if (!board) return;
+
+        board.strokes = [];
+        board.texts = [];
+
+        io.to(meetingId).emit("canvas-cleared", { boardId });
+
+        console.log(
+            room.participants.get(socket.id),
+            "cleared",
+            board.title
+        );
+    });
+
+    // LEGACY MESSAGE EVENT
     socket.on("send-message", ({ meetingId, message } = {}) => {
         const room = rooms.get(meetingId);
 
         if (
-            !room ||
-            !room.participants.has(socket.id) ||
+            !isParticipant(room, socket.id) ||
             typeof message !== "string" ||
             !message.trim()
-        ) {
-            return;
-        }
+        ) return;
 
         const board = room.boards.find(
             item => item.id === room.activeBoardId
@@ -177,8 +274,7 @@ io.on("connection", (socket) => {
         if (!board) return;
 
         const newMessage = {
-            id: `${Date.now()}-${socket.id}`,
-            boardId: board.id,
+            id: randomUUID(),
             username: room.participants.get(socket.id),
             message: message.trim(),
             time: new Date().toLocaleTimeString()
@@ -189,7 +285,7 @@ io.on("connection", (socket) => {
         io.to(meetingId).emit("chat-message", newMessage);
     });
 
-    // WEBRTC SIGNALING.
+    // WEBRTC SIGNALING
     const relaySignal = (eventName) => {
         socket.on(eventName, ({ targetId, data } = {}) => {
             if (!targetId || !data) return;
@@ -214,7 +310,7 @@ io.on("connection", (socket) => {
     relaySignal("webrtc-answer");
     relaySignal("webrtc-ice-candidate");
 
-    // REMOVE PARTICIPANT.
+    // REMOVE PARTICIPANT
     const removeParticipant = () => {
         for (const [meetingId, room] of rooms) {
             if (!room.participants.has(socket.id)) continue;
@@ -224,13 +320,9 @@ io.on("connection", (socket) => {
             room.participants.delete(socket.id);
             socket.leave(meetingId);
 
-            const participants = Array.from(
-                room.participants.values()
-            );
-
             io.to(meetingId).emit("user-left", {
                 username,
-                participants
+                participants: Array.from(room.participants.values())
             });
 
             if (room.participants.size === 0) {
