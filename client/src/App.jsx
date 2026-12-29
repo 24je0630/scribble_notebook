@@ -22,6 +22,9 @@ function App() {
   const [messages, setMessages] = useState([])
   const [connectingAudio, setConnectingAudio] = useState(false)
 
+  const [boards, setBoards] = useState([])
+  const [activeBoardId, setActiveBoardId] = useState(null)
+
   const localStreamRef = useRef(null)
   const peerConnectionRef = useRef(null)
   const remoteAudioRef = useRef(null)
@@ -29,7 +32,7 @@ function App() {
   const joinedMeetingRef = useRef(false)
   const peerIdRef = useRef(null)
 
-  // Close the existing peer connection.
+  // Close existing peer connection.
   const closePeerConnection = () => {
     if (peerConnectionRef.current) {
       peerConnectionRef.current.ontrack = null
@@ -48,7 +51,10 @@ function App() {
 
   // Create WebRTC peer connection.
   const createPeerConnection = (peerId) => {
-    if (peerConnectionRef.current && peerIdRef.current === peerId) {
+    if (
+      peerConnectionRef.current &&
+      peerIdRef.current === peerId
+    ) {
       return peerConnectionRef.current
     }
 
@@ -59,7 +65,6 @@ function App() {
     peerConnectionRef.current = pc
     peerIdRef.current = peerId
 
-    // Add local microphone audio.
     const localStream = localStreamRef.current
 
     if (localStream) {
@@ -68,18 +73,19 @@ function App() {
       })
     }
 
-    // Receive remote audio.
     pc.ontrack = (event) => {
       if (remoteAudioRef.current && event.streams[0]) {
         remoteAudioRef.current.srcObject = event.streams[0]
 
         remoteAudioRef.current.play().catch(err => {
-          console.log('Remote audio playback needs user interaction:', err)
+          console.log(
+            'Remote audio playback needs user interaction:',
+            err
+          )
         })
       }
     }
 
-    // Send ICE candidates to the other user.
     pc.onicecandidate = (event) => {
       if (event.candidate) {
         socket.emit('webrtc-ice-candidate', {
@@ -108,7 +114,7 @@ function App() {
     return pc
   }
 
-  // Start the offer from the newly joined participant.
+  // Start audio connection.
   const startAudioConnection = async (peerId) => {
     try {
       setConnectingAudio(true)
@@ -116,7 +122,6 @@ function App() {
       const pc = createPeerConnection(peerId)
 
       const offer = await pc.createOffer()
-
       await pc.setLocalDescription(offer)
 
       socket.emit('webrtc-offer', {
@@ -130,7 +135,7 @@ function App() {
     }
   }
 
-  // Receive an offer from the other participant.
+  // Receive offer.
   const handleOffer = async ({ from, data }) => {
     try {
       const pc = createPeerConnection(from)
@@ -148,7 +153,6 @@ function App() {
       pendingCandidatesRef.current = []
 
       const answer = await pc.createAnswer()
-
       await pc.setLocalDescription(answer)
 
       socket.emit('webrtc-answer', {
@@ -230,6 +234,13 @@ function App() {
     }
   }
 
+  // Apply shared board state received from server.
+  const applyBoardState = (data) => {
+    setBoards(data.boards || [])
+    setActiveBoardId(data.activeBoardId || null)
+    setMessages(data.messages || [])
+  }
+
   // Socket event listeners.
   useEffect(() => {
     socket.connect()
@@ -241,8 +252,9 @@ function App() {
     const onJoinedMeeting = async (data) => {
       setJoined(true)
       joinedMeetingRef.current = true
+
       setParticipants(data.participants || [])
-      setMessages(data.messages || [])
+      applyBoardState(data)
       setError('')
 
       const stream = await enableMicrophone()
@@ -252,7 +264,6 @@ function App() {
         return
       }
 
-      // Only the newcomer creates the initial offer.
       if (stream && data.peers?.length > 0) {
         await startAudioConnection(data.peers[0].id)
       }
@@ -275,8 +286,12 @@ function App() {
       setError(message)
     }
 
+    const onBoardState = (data) => {
+      applyBoardState(data)
+    }
+
     const onChatMessage = (data) => {
-      setMessages(prev => [...prev, data])
+     setMessages(prev => [...prev, data])
     }
 
     const onOffer = handleOffer
@@ -288,6 +303,7 @@ function App() {
     socket.on('user-joined', onUserJoined)
     socket.on('user-left', onUserLeft)
     socket.on('join-error', onJoinError)
+    socket.on('board-state', onBoardState)
     socket.on('chat-message', onChatMessage)
 
     socket.on('webrtc-offer', onOffer)
@@ -302,6 +318,7 @@ function App() {
       socket.off('user-joined', onUserJoined)
       socket.off('user-left', onUserLeft)
       socket.off('join-error', onJoinError)
+      socket.off('board-state', onBoardState)
       socket.off('chat-message', onChatMessage)
 
       socket.off('webrtc-offer', onOffer)
@@ -315,7 +332,6 @@ function App() {
       })
 
       localStreamRef.current = null
-
       socket.disconnect()
     }
   }, [])
@@ -340,7 +356,24 @@ function App() {
     })
   }
 
-  // Mute / unmute actual microphone track.
+  // Create new discussion.
+  const createBoard = () => {
+    socket.emit('create-board', {
+      meetingId: meetingId.trim()
+    })
+  }
+
+  // Switch shared discussion.
+  const switchBoard = (boardId) => {
+    if (!boardId || boardId === activeBoardId) return
+
+    socket.emit('switch-board', {
+      meetingId: meetingId.trim(),
+      boardId
+    })
+  }
+
+  // Mute / unmute microphone.
   const toggleMic = () => {
     const stream = localStreamRef.current
 
@@ -387,12 +420,18 @@ function App() {
     setJoined(false)
     setParticipants([])
     setMessages([])
+    setBoards([])
+    setActiveBoardId(null)
     setMicOn(false)
     setConnectingAudio(false)
     setError('')
   }
 
-  // JOIN SCREEN
+  const activeBoard = boards.find(
+    board => board.id === activeBoardId
+  )
+
+  // JOIN SCREEN.
   if (!joined) {
     return (
       <div style={{
@@ -453,7 +492,7 @@ function App() {
     )
   }
 
-  // MEETING SCREEN
+  // MEETING SCREEN.
   return (
     <div style={{
       height: '100dvh',
@@ -470,7 +509,8 @@ function App() {
         justifyContent: 'space-between',
         padding: '0 18px',
         background: '#fff',
-        gap: '12px'
+        gap: '12px',
+        flexWrap: 'wrap'
       }}>
         <strong style={{ fontSize: '23px' }}>
           SyncBoard
@@ -490,6 +530,59 @@ function App() {
           </span>
         </div>
       </header>
+
+      {/* SHARED DISCUSSION CONTROLS */}
+      <div style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: '10px',
+        padding: '10px 12px',
+        background: '#fff',
+        borderTop: '1px solid #eee',
+        borderBottom: '1px solid #ddd',
+        flexWrap: 'wrap'
+      }}>
+        <strong>Discussions:</strong>
+
+        <select
+          value={activeBoardId || ''}
+          onChange={e => switchBoard(e.target.value)}
+          style={{
+            padding: '8px 12px',
+            borderRadius: '6px',
+            border: '1px solid #ccc',
+            fontSize: '14px',
+            maxWidth: '180px'
+          }}
+        >
+          {boards.map(board => (
+            <option key={board.id} value={board.id}>
+              {board.title}
+            </option>
+          ))}
+        </select>
+
+        <button
+          onClick={createBoard}
+          style={{
+            padding: '8px 14px',
+            borderRadius: '6px',
+            border: 'none',
+            background: '#2563eb',
+            color: 'white',
+            cursor: 'pointer'
+          }}
+        >
+          + New Discussion
+        </button>
+
+        <span style={{
+          fontSize: '13px',
+          color: '#666'
+        }}>
+          Everyone is viewing: {activeBoard?.title || 'Loading...'}
+        </span>
+      </div>
 
       <main style={{
         flex: 1,
@@ -511,13 +604,17 @@ function App() {
         alignItems: 'center',
         gap: '15px',
         background: '#fff',
-        borderTop: '1px solid #ddd'
+        borderTop: '1px solid #ddd',
+        flexWrap: 'wrap'
       }}>
         <button onClick={toggleMic}>
           {micOn ? '🎙 Mic On' : '🔇 Mic Off'}
         </button>
 
-        <span style={{ fontSize: '13px', color: '#555' }}>
+        <span style={{
+          fontSize: '13px',
+          color: '#555'
+        }}>
           {connectingAudio
             ? 'Connecting audio...'
             : participants.length === 2
@@ -533,7 +630,6 @@ function App() {
         </button>
       </footer>
 
-      {/* Remote participant audio */}
       <audio
         ref={remoteAudioRef}
         autoPlay
